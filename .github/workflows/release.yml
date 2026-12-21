@@ -1,0 +1,136 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag (e.g. v1.0.0); defaults to package.sdn version'
+        required: false
+        default: ''
+        type: string
+      publish:
+        description: 'Publish GitHub Release (default false for manual dry-run)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Verify & Release (.spk)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build deterministic .spk, checksum, manifest, and verify extraction
+        id: pkg
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          python3 - <<'PY'
+          import hashlib, os, pathlib, re, shutil, subprocess, tarfile, tempfile
+
+          manifest = pathlib.Path("package.sdn")
+          txt = manifest.read_text(encoding="utf-8")
+          m_ver = re.search(r"(?m)^\s*version\s*:\s*['\"]?([^'\"\s#]+)", txt)
+          pkg_ver = m_ver.group(1) if m_ver else ""
+          if not pkg_ver:
+              raise SystemExit("ERROR: missing version in package.sdn")
+          event_name = os.environ.get("EVENT_NAME", "")
+          raw_tag = os.environ.get("REF_NAME", "") if event_name == "push" else os.environ.get("INPUT_TAG", "").strip()
+          if raw_tag:
+              version = raw_tag[1:] if raw_tag.startswith("v") else raw_tag
+              tag = raw_tag if raw_tag.startswith("v") else f"v{raw_tag}"
+          else:
+              version = pkg_ver
+              tag = f"v{pkg_ver}"
+          prerelease = "true" if "-" in version else "false"
+          spk_name = f"simple-package-greeting-{version}-noarch.spk"
+          sha_name = f"{spk_name}.sha256"
+          source_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+
+          work = pathlib.Path(tempfile.mkdtemp(prefix="greeting-spk-"))
+          try:
+              stage = work / "stage"
+              stage.mkdir()
+              for rel in ("package.sdn", "README.md", "LICENSE", "src"):
+                  p = pathlib.Path(rel)
+                  if p.is_dir():
+                      shutil.copytree(p, stage / rel)
+                  elif p.is_file():
+                      shutil.copy2(p, stage / rel)
+              spk_path = pathlib.Path("dist") / spk_name
+              with tarfile.open(spk_path, "w:gz") as tf:
+                  for item in sorted(stage.iterdir(), key=lambda x: x.name):
+                      tf.add(item, arcname=item.name)
+              digest = hashlib.sha256(spk_path.read_bytes()).hexdigest()
+              (pathlib.Path("dist") / sha_name).write_text(f"{digest}  {spk_name}\n", encoding="utf-8")
+              clean = work / "clean"
+              clean.mkdir()
+              with tarfile.open(spk_path, "r:gz") as tf:
+                  tf.extractall(clean)
+              assert (clean / "package.sdn").is_file()
+              assert (clean / "src" / "greeting.spl").is_file()
+              (pathlib.Path("dist") / "release-manifest.sdn").write_text(
+                  f"schema: simple-package-release/v1\n"
+                  f"name: simple-package-greeting\n"
+                  f"package_id: \"@ormastes/greeting\"\n"
+                  f"version: {version}\n"
+                  f"tag: {tag}\n"
+                  f"platform: noarch\n"
+                  f"archive: {spk_name}\n"
+                  f"sha256: {digest}\n"
+                  f"source_commit: {source_commit}\n",
+                  encoding="utf-8",
+              )
+              out = os.environ.get("GITHUB_OUTPUT")
+              if out:
+                  with open(out, "a", encoding="utf-8") as fh:
+                      fh.write(f"tag={tag}\nspk_name={spk_name}\nsha_name={sha_name}\nprerelease={prerelease}\n")
+              print(f"Verified {spk_name} ({digest})")
+          finally:
+              shutil.rmtree(work, ignore_errors=True)
+          PY
+
+      - name: Upload workflow release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: simple-package-greeting-${{ steps.pkg.outputs.tag }}
+          path: |
+            dist/${{ steps.pkg.outputs.spk_name }}
+            dist/${{ steps.pkg.outputs.sha_name }}
+            dist/release-manifest.sdn
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create immutable GitHub Release
+        if: github.event_name == 'push' || inputs.publish == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.pkg.outputs.tag }}
+          SPK_NAME: ${{ steps.pkg.outputs.spk_name }}
+          SHA_NAME: ${{ steps.pkg.outputs.sha_name }}
+          PRERELEASE: ${{ steps.pkg.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "ERROR: release ${TAG_NAME} already exists" >&2
+            exit 1
+          fi
+          args=("$TAG_NAME" --title "$SPK_NAME" --notes "Release $TAG_NAME ($SPK_NAME)")
+          if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
+          if [ "${{ github.event_name }}" != "push" ]; then args+=(--target "$GITHUB_SHA"); fi
+          gh release create "${args[@]}" "dist/$SPK_NAME" "dist/$SHA_NAME" "dist/release-manifest.sdn"
